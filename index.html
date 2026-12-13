@@ -8,7 +8,7 @@ body{margin:0;background:#101c46;color:#fff;font:15px system-ui,sans-serif}
 button,select{font:inherit;padding:11px;border:0;border-radius:8px}button{background:#ffd23f;font-weight:700}
 #prev{width:100%;background:#000;border-radius:8px}canvas#gl{display:none;position:fixed;inset:0;touch-action:none}
 </style>
-<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}</script>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
 </head><body>
 <canvas id="gl"></canvas>
 <div id="menu">
@@ -22,10 +22,22 @@ button,select{font:inherit;padding:11px;border:0;border-radius:8px}button{backgr
 </div>
 <script type="module">
 import * as THREE from 'three';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 const $=id=>document.getElementById(id), V=(x=0,y=0,z=0)=>new THREE.Vector3(x,y,z), clamp=THREE.MathUtils.clamp;
 let H=1.65,EYE=1.5;
 const R=0.28,HAND=0.1,STEP=1/60,MAXV=5;
 let side='left', running=false;
+
+/* One Euro фильтр: на медленных движениях гасит дрожь, на быстрых почти не отстаёт (beta большая = меньше лага) */
+class OneEuro{
+  constructor(mc=1.5,beta=10){this.mc=mc;this.beta=beta}
+  f(x,dt){
+    if(!this.x){this.x=x.clone();this.d=V();return x.clone()}
+    const a=c=>1/(1+1/(2*Math.PI*c*dt));
+    this.d.lerp(x.clone().sub(this.x).divideScalar(dt),a(1));
+    this.x.lerp(x,a(this.mc+this.beta*this.d.length()));return this.x.clone();
+  }
+}
 
 /* ===== СУСТАВЫ РУК И ЩИПОК ===== */
 const F=['index-finger','middle-finger','ring-finger','pinky-finger'];
@@ -40,7 +52,7 @@ const SIDES=['left','right'];
 
 class Hand{
   constructor(scene,side){
-    this.side=side;this.tracked=false;this.pinching=false;this.strength=0;this.seen=0;
+    this.side=side;this.tracked=false;this.pinching=false;this.strength=0;this.seen=0;this.pf=null;this.curl=null;this.quat=new THREE.Quaternion();
     this.joints=new Map();this.group=new THREE.Group();this.group.visible=false;scene.add(this.group);
     const geo=new THREE.SphereGeometry(1,8,6);
     this.mat=new THREE.MeshBasicMaterial({color:side==='left'?0x00e5ff:0xff5ad1});
@@ -67,7 +79,7 @@ class HandTracker extends EventTarget{
   emit(type,hand,extra={}){this.dispatchEvent(new CustomEvent(type,{detail:{hand:hand.side,strength:hand.strength,...extra}}))}
   lose(hand){
     if(hand.pinching){hand.pinching=false;hand.strength=0;this.emit('OnPinchEnd',hand,{lost:true})}
-    hand.tracked=false;hand.strength=0;hand.joints.clear();hand.group.visible=false;
+    hand.tracked=false;hand.strength=0;hand.joints.clear();hand.group.visible=false;hand.pf=null;hand.curl=null;
   }
   apply(hand){
     const a=hand.joints.get('thumb-tip'), b=hand.joints.get('index-finger-tip');
@@ -96,23 +108,38 @@ class HandTracker extends EventTarget{
       this.apply(hand);
     }
   }
-  /* Телефон: result от HandLandmarker, camera = {position, quaternion, aspect: h/w} */
-  updateMediaPipe(result,camera,now){
-    // задняя камера не зеркалит картинку, поэтому метки Left/Right меняются местами
-    this.mpSides=(result.handednesses||[]).map(h=>h[0].categoryName==='Left'?'right':'left');
+  /* Телефон: result от HandLandmarker, camera = {position, quaternion, aspect: h/w}, primary = выбранная свободная рука */
+  updateMediaPipe(result,camera,now,primary){
+    // задняя камера не зеркалит картинку, поэтому метки Left/Right меняются местами.
+    // Метка на быстрых движениях мигает, поэтому если в кадре одна рука — она всегда наша, без оглядки на метку.
+    const labels=(result.handednesses||[]).map(h=>h[0].categoryName==='Left'?'right':'left');
+    this.mpSides=result.landmarks.length===1?[primary]:labels;
     for(const side of SIDES){
       const hand=this.hands[side], i=this.mpSides.indexOf(side);
-      if(i<0){if(now-hand.seen>150)this.lose(hand);continue}
+      if(i<0){if(now-hand.seen>450)this.lose(hand);continue} // до 450 мс держим последнюю позу
+      const gap=now-hand.seen;
+      if(gap>600||!hand.pf)hand.pf=Array.from({length:21},()=>new OneEuro(2,12));
+      const dt=clamp(hand.seen?gap/1000:.033,.008,.2);
       hand.seen=now;
       const p=result.landmarks[i], w=result.worldLandmarks[i], asp=camera.aspect;
       const size=Math.hypot(p[9].x-p[0].x,(p[9].y-p[0].y)*asp);
       const depth=THREE.MathUtils.clamp(0.75*0.09/Math.max(size,0.02),0.2,1);
       const wrist=new THREE.Vector3((p[0].x-0.5)*depth/0.75,-(p[0].y-0.5)*asp*depth/0.75,-depth);
-      const pts=w.map(q=>new THREE.Vector3(q.x-w[0].x,w[0].y-q.y,w[0].z-q.z).add(wrist)
-        .applyQuaternion(camera.quaternion).add(camera.position));
-      // нормаль тыльной стороны ладони
+      const pts=w.map((q,k)=>hand.pf[k].f(new THREE.Vector3(q.x-w[0].x,w[0].y-q.y,w[0].z-q.z).add(wrist)
+        .applyQuaternion(camera.quaternion).add(camera.position),dt));
+      // нормаль ладони (от ладони наружу)
       const a=pts[5].clone().sub(pts[0]), b=pts[17].clone().sub(pts[0]);
       const up=(side==='right'?b.clone().cross(a):a.clone().cross(b)).normalize();
+      // ориентация модели руки: пальцы = -Z, тыл ладони = +Y
+      const bz=pts[9].clone().sub(pts[0]).normalize().negate();
+      const by=up.clone().negate().addScaledVector(bz,up.dot(bz)).normalize();
+      hand.quat.setFromRotationMatrix(new THREE.Matrix4().makeBasis(by.clone().cross(bz),by,bz));
+      // сгибы пальцев: углы между соседними костями (большой, указательный, средний, безымянный, мизинец)
+      const dir=(m,n)=>pts[n].clone().sub(pts[m]).normalize();
+      const ang=(m,n,o,q)=>Math.acos(clamp(dir(m,n).dot(dir(o,q)),-1,1));
+      const curl=[ang(0,1,1,2),ang(1,2,2,3),ang(2,3,3,4)];
+      for(let f=0;f<4;f++){const k=5+f*4;curl.push(ang(0,k,k,k+1),ang(k,k+1,k+1,k+2),ang(k+1,k+2,k+2,k+3))}
+      hand.curl=curl;
       hand.joints.clear();
       MP.forEach((name,k)=>{
         const tip=k>0&&k%4===0, from=pts[tip?k-1:k], to=pts[tip?k:k===0?9:k+1];
@@ -151,11 +178,49 @@ function nearest(p,max){
   for(const b of boxes){const q=b.clampPoint(p,V()),d=q.distanceTo(p);if(d<bd){bd=d;best=q}}
   return best;
 }
+/* ===== МОДЕЛЬ РУКИ (hand.glb, левая; правая = зеркало) ===== */
+const HAND_URL='hand.glb', HAND_SCALE=.0215, CURL_SIGN=1; // если пальцы гнутся не в ту сторону — поставьте -1
+const CURL_MAX=[.8,1.1,1.2, 1.6,1.9,1.4, 1.6,1.9,1.4, 1.6,1.9,1.4, 1.6,1.9,1.4];
+const FIST=[.5,.7,.9, 1.4,1.7,1.1, 1.4,1.7,1.1, 1.4,1.7,1.1, 1.4,1.7,1.1];
+const SKIN=0xe0a47c, gltfLoader=new GLTFLoader(), tmpQ=new THREE.Quaternion();
+function qIn(root,b){ // поворот кости в системе модели
+  const q=new THREE.Quaternion(),ch=[];
+  for(let o=b;o;o=o.parent){ch.push(o);if(o===root)break}
+  for(let k=ch.length-1;k>=0;k--)q.multiply(ch[k].quaternion);
+  return q;
+}
 function makeHand(){
-  const g=new THREE.Group(), m=new THREE.MeshLambertMaterial({color:0xffc49b});
-  const part=(w,h,d,x,y,z)=>{const p=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),m);p.position.set(x,y,z);g.add(p)};
+  const g=new THREE.Group(), fb=new THREE.Group(), m=new THREE.MeshLambertMaterial({color:0xffc49b});
+  const part=(w,h,d,x,y,z)=>{const p=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),m);p.position.set(x,y,z);fb.add(p)};
   part(.1,.04,.1,0,0,0);for(let i=0;i<4;i++)part(.021,.028,.08,-.038+i*.025,0,-.09);part(.03,.03,.07,.065,0,-.02);
-  g.userData.mat=m;scene.add(g);return g;
+  g.add(fb);g.userData.mat=m;g.userData.base=new THREE.Color(0xffc49b);g.userData.cur=new Array(15).fill(0);scene.add(g);
+  gltfLoader.load(HAND_URL,gl=>{
+    const model=gl.scene, inner=new THREE.Group(), pivot=new THREE.Group();
+    const skin=new THREE.MeshStandardMaterial({color:SKIN,roughness:.6,metalness:0,side:THREE.DoubleSide});
+    model.traverse(o=>{if(o.isMesh){o.material=skin;o.frustumCulled=false}});
+    inner.add(model);inner.position.set(0,-2.5,0);          // центр ладони в начало координат
+    pivot.add(inner);pivot.scale.setScalar(HAND_SCALE);
+    pivot.quaternion.set(0,Math.SQRT1_2,-Math.SQRT1_2,0);    // пальцы -Z, ладонь вниз, большой палец +X
+    const bones={};
+    model.traverse(o=>{const k=o.isBone&&/^([1-5])-([1-3])_/.exec(o.name);if(k)bones[k[1]+k[2]]=o});
+    const fingers=[];
+    for(const f of [1,2,3,4,5])for(const j of [1,2,3]){
+      const bone=bones[''+f+j];if(!bone){fingers.length=0;break}
+      const q=qIn(model,bone), d=V(0,1,0).applyQuaternion(q);
+      const axis=d.clone().cross(f===1?V(.6,0,.8):V(0,0,1));  // ось сгиба: палец гнётся к ладони
+      if(axis.lengthSq()<1e-6)axis.set(1,0,0);
+      fingers.push({bone,rest:bone.quaternion.clone(),axis:axis.normalize().applyQuaternion(q.clone().invert())});
+    }
+    g.userData.fingers=fingers.length===15?fingers:null;
+    g.userData.mat=skin;g.userData.base=new THREE.Color(SKIN);
+    g.remove(fb);g.add(pivot);
+  },undefined,()=>console.warn('hand.glb не найден — показываю кубики'));
+  return g;
+}
+function applyCurl(g,t){ // t = 15 углов (рад) или null = открытая ладонь
+  const u=g.userData;if(!u.fingers)return;
+  for(let i=0;i<15;i++){u.cur[i]+=((t?t[i]:0)-u.cur[i])*.6;
+    const f=u.fingers[i];f.bone.quaternion.copy(f.rest).multiply(tmpQ.setFromAxisAngle(f.axis,CURL_SIGN*Math.min(u.cur[i],CURL_MAX[i])))}
 }
 const freeHand=makeHand(), padHand=makeHand();
 const tracking=new HandTracker(scene);
@@ -164,7 +229,7 @@ tracking.addEventListener('OnPinchStart',()=>navigator.vibrate?.(20));
 /* ===== СТЕРЕО-РЕНДЕР ===== */
 const renderer=new THREE.WebGLRenderer({canvas:$('gl')});
 const camera=new THREE.PerspectiveCamera(105,1,.05,100);scene.add(camera);
-const rt=new THREE.WebGLRenderTarget(2,2,{type:THREE.HalfFloatType,samples:4});
+const rt=new THREE.WebGLRenderTarget(2,2,{type:THREE.HalfFloatType,samples:2});
 const post=new THREE.Scene(), flat=new THREE.OrthographicCamera(-1,1,1,-1,0,1);
 post.add(new THREE.Mesh(new THREE.PlaneGeometry(2,2),new THREE.ShaderMaterial({
   uniforms:{map:{value:rt.texture}},
@@ -177,7 +242,7 @@ post.add(new THREE.Mesh(new THREE.PlaneGeometry(2,2),new THREE.ShaderMaterial({
   #include <colorspace_fragment>
   }`})));
 function resize(){
-  renderer.setPixelRatio(Math.min(devicePixelRatio,1.5));renderer.setSize(innerWidth,innerHeight);
+  renderer.setPixelRatio(Math.min(devicePixelRatio,1.25));renderer.setSize(innerWidth,innerHeight);
   const s=renderer.getDrawingBufferSize(new THREE.Vector2());rt.setSize(s.x,s.y);
   camera.aspect=s.x/2/s.y;camera.updateProjectionMatrix();
 }
@@ -211,28 +276,20 @@ addEventListener('deviceorientation',e=>{
 function calibrate(){yawQ.setFromAxisAngle(V(0,1,0),-new THREE.Euler().setFromQuaternion(devQ,'YXZ').y)}
 
 /* ===== ТРЕКИНГ КАМЕРЫ ===== */
-class OneEuro{
-  f(x,dt){
-    if(!this.x){this.x=x.clone();this.d=V();return x.clone()}
-    const a=c=>1/(1+1/(2*Math.PI*c*dt));
-    this.d.lerp(x.clone().sub(this.x).divideScalar(dt),a(1));
-    this.x.lerp(x,a(1.2+3*this.d.length()));return this.x.clone();
-  }
-}
 const video=document.createElement('video');video.muted=true;video.playsInline=true;
 const pc=$('prev').getContext('2d');
-const hand={seen:0,visible:false,fist:false,off:V(),delta:V(),fresh:false,filter:new OneEuro()};
+const hand={seen:0,last:0,visible:false,fist:false,off:V(),wf:V(),vel:V(),delta:V(),fresh:false,filter:new OneEuro()};
 let tracker,camState='не запущена',lastVideo=-1,dark=false,frames=0;
 const BONES=[[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
 async function initCamera(){
   if(!isSecureContext){camState='нужен HTTPS';return}
   try{
-    video.srcObject=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'environment',width:640,height:480}});
+    video.srcObject=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'environment',width:{ideal:640},height:{ideal:480},frameRate:{ideal:60}}});
     await video.play();camState='загрузка модели…';
     const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
     const {FilesetResolver,HandLandmarker}=await import(base+'/vision_bundle.mjs');
     const files=await FilesetResolver.forVisionTasks(base+'/wasm');
-    const make=delegate=>HandLandmarker.createFromOptions(files,{runningMode:'VIDEO',numHands:2,baseOptions:{delegate,
+    const make=delegate=>HandLandmarker.createFromOptions(files,{runningMode:'VIDEO',numHands:2,minHandDetectionConfidence:.35,minHandPresenceConfidence:.35,minTrackingConfidence:.35,baseOptions:{delegate,
       modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'}});
     tracker=await make('GPU').catch(()=>make('CPU'));camState='ищу ладонь';
   }catch(e){camState='ошибка: '+e.message}
@@ -242,17 +299,24 @@ function track(now){
   if(video.readyState<2||video.currentTime===lastVideo)return;
   lastVideo=video.currentTime;
   const W=320,h=240;pc.drawImage(video,0,0,W,h);
-  if(frames++%30===0){ // BOBOVR: крышка может закрывать камеру
+  if(frames++%90===0){ // BOBOVR: крышка может закрывать камеру
     const d=pc.getImageData(0,0,W,h).data;let s=0,n=0;
     for(let i=0;i<d.length;i+=400){s+=d[i+1];n++}
     dark=s/n<20;
   }
   if(!tracker)return;
+  const rdt=clamp((now-(hand.last||now))/1000,0,.06);hand.last=now;
   const res=tracker.detectForVideo(video,now);
   const asp=video.videoHeight/video.videoWidth;
-  tracking.updateMediaPipe(res,{position:eye(),quaternion:headQ,aspect:asp},now);
-  const own=Math.max(0,tracking.mpSides.indexOf(side)), p=res.landmarks[own];
-  if(!p){if(now-hand.seen>250){hand.visible=false;hand.filter=new OneEuro();camState='ищу ладонь'}return}
+  tracking.updateMediaPipe(res,{position:eye(),quaternion:headQ,aspect:asp},now,side);
+  const own=tracking.mpSides.indexOf(side), p=own>=0?res.landmarks[own]:null;
+  if(!p){ // рука пропала: держим и плавно доводим по скорости, сбрасываем только через 600 мс
+    if(!hand.visible)return;
+    const gap=now-hand.seen;
+    if(gap>600){hand.visible=false;hand.filter=new OneEuro();hand.vel.set(0,0,0);camState='ищу ладонь'}
+    else{hand.off.addScaledVector(hand.vel,rdt*Math.max(0,1-gap/250));camState='держу…'}
+    return;
+  }
   pc.strokeStyle='#39ff14';pc.lineWidth=3;
   for(const chain of BONES){pc.beginPath();chain.forEach(i=>pc.lineTo(p[i].x*W,p[i].y*h));pc.stroke()}
   const dist=(a,b)=>Math.hypot(p[a].x-p[b].x,(p[a].y-p[b].y)*asp);
@@ -261,10 +325,11 @@ function track(now){
   const local=V((c.x-.5)*depth/.75,-(c.y-.5)*asp*depth/.75,-depth); // система головы
   const dt=clamp((now-hand.seen)/1000,.016,.2);
   const world=hand.filter.f(local.applyQuaternion(headQ),dt);       // оси мира
-  hand.delta.copy(world).sub(hand.off);
-  hand.fresh=hand.visible&&hand.delta.length()<.25;
-  hand.off.copy(world);hand.dt=dt;hand.seen=now;hand.visible=true;
-  hand.fist=[8,12,16,20].filter(t=>dist(t,0)<dist(t-2,0)*1.1).length>=3||tracking.hands[tracking.mpSides[own]].pinching;
+  hand.delta.copy(world).sub(hand.wf);                               // от последнего ИЗМЕРЕНИЯ, а не от предсказания
+  hand.fresh=hand.visible&&hand.delta.length()<.45;
+  if(hand.visible)hand.vel.lerp(hand.delta.clone().divideScalar(dt).clampLength(0,6),.5);
+  hand.wf.copy(world);hand.off.copy(world);hand.dt=dt;hand.seen=now;hand.visible=true;
+  hand.fist=[8,12,16,20].filter(t=>dist(t,0)<dist(t-2,0)*1.1).length>=3||tracking.hands[side].pinching;
   camState=hand.fist?'кулак':'ладонь';
 }
 
@@ -365,11 +430,11 @@ function physics(){
   if(grounded&&!grip){const f=Math.exp(-3.5*STEP);vel.x*=f;vel.z*=f}
   if(pos.y<-5){pos.set(0,0,2);vel.set(0,0,0)}
 }
-function showHand(g,p,on){ // сферический коллайдер кисти: не проходит сквозь стены
-  g.position.copy(p);g.quaternion.copy(headQ);
+function showHand(g,p,on,rot){ // сферический коллайдер кисти: не проходит сквозь стены
+  g.position.copy(p);g.quaternion.copy(rot);
   const q=nearest(p,HAND);
   if(q){const n=p.clone().sub(q);if(n.lengthSq()<1e-6)n.set(0,1,0);g.position.copy(q).addScaledVector(n.normalize(),HAND)}
-  g.userData.mat.color.set(on?0x39ff14:0xffc49b);
+  g.userData.mat.color.set(on?0x39ff14:g.userData.base);
 }
 
 /* ===== ГЛАВНЫЙ ЦИКЛ ===== */
@@ -387,7 +452,9 @@ function loop(now){
   
   for(acc+=dt;acc>=STEP;acc-=STEP)physics();
   camera.position.copy(eye());camera.quaternion.copy(headQ);
-  showHand(padHand,handW,grip);showHand(freeHand,freeW,step);freeHand.visible=hand.visible;
+  const th=tracking.hands[side];
+  applyCurl(padHand,grip?FIST:null);applyCurl(freeHand,hand.visible?th.curl:null);
+  showHand(padHand,handW,grip,headQ);showHand(freeHand,freeW,step,hand.visible?th.quat:headQ);freeHand.visible=hand.visible;
   freeHand.scale.x=side==='left'?1:-1;padHand.scale.x=-freeHand.scale.x;
   if(now-ui>150){
     ui=now;hx.fillStyle='#000';hx.fillRect(0,0,640,160);hx.drawImage($('prev'),430,4,202,152);
