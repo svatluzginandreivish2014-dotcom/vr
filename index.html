@@ -6,13 +6,14 @@
 body{margin:0;background:#101c46;color:#fff;font:15px system-ui,sans-serif}
 #menu{display:flex;flex-direction:column;gap:10px;max-width:420px;margin:auto;padding:16px}
 button,select{font:inherit;padding:11px;border:0;border-radius:8px}button{background:#ffd23f;font-weight:700}
-#prev{width:100%;background:#000;border-radius:8px}canvas#gl{display:none;position:fixed;inset:0;touch-action:none}
+#mon{width:100%;height:240px;border-radius:8px;background:radial-gradient(circle at 50% 40%,#2a3f8f,#101c46 70%)}#prev{width:100%;background:#000;border-radius:8px}canvas#gl{display:none;position:fixed;inset:0;touch-action:none}
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
 </head><body>
 <canvas id="gl"></canvas>
 <div id="menu">
 <h2>Gorilla VR</h2>
+<canvas id="mon"></canvas>
 <label>Свободная рука <select id="side"><option value="left">левая</option><option value="right">правая</option></select></label>
 <label>IPD: <b id="ipdv">63</b> мм<br><input id="ipd" type="range" min="54" max="74" value="63" style="width:100%"></label>
 <button id="perm">1. Разрешить датчики и камеру</button>
@@ -84,14 +85,13 @@ class HandTracker extends EventTarget{
   apply(hand){
     const a=hand.joints.get('thumb-tip'), b=hand.joints.get('index-finger-tip');
     if(!a||!b)return this.lose(hand);
-    hand.tracked=hand.group.visible=true;
+    hand.tracked=true;hand.group.visible=false; // скелет не рисуем, показываем только 3D-руку
     const d=a.position.distanceTo(b.position);
     hand.strength=THREE.MathUtils.clamp((PINCH_OFF-d)/(PINCH_OFF-PINCH_FULL),0,1);
     if(!hand.pinching&&d<PINCH_ON){hand.pinching=true;this.emit('OnPinchStart',hand)}
     else if(hand.pinching&&d>PINCH_OFF){hand.pinching=false;this.emit('OnPinchEnd',hand,{lost:false})}
     if(hand.pinching)this.emit('OnPinchHold',hand);
     hand.mat.opacity=1;hand.mat.color.set(hand.pinching?0x39ff14:hand.side==='left'?0x00e5ff:0xff5ad1);
-    hand.draw();
   }
   /* Шлем: вызывать каждый XR-кадр */
   updateXR(frame,refSpace){
@@ -154,17 +154,17 @@ class HandTracker extends EventTarget{
 
 /* ===== АРЕНА ===== */
 const scene=new THREE.Scene();scene.background=new THREE.Color(0x101c46);
-scene.add(new THREE.HemisphereLight(0xffffff,0x556688,2.4));
+const hemi=new THREE.HemisphereLight(0xffffff,0x556688,2.4);scene.add(hemi);
 const sun=new THREE.DirectionalLight(0xffffff,1);sun.position.set(3,8,5);scene.add(sun);
 const tc=document.createElement('canvas');tc.width=tc.height=128;
 const tx=tc.getContext('2d');tx.fillStyle='#fff';tx.fillRect(0,0,128,128);
 tx.strokeStyle='#222';tx.lineWidth=8;tx.strokeRect(0,0,128,128);
 const grid=new THREE.CanvasTexture(tc);grid.wrapS=grid.wrapT=THREE.RepeatWrapping;grid.colorSpace=THREE.SRGBColorSpace;grid.anisotropy=8;
-const boxes=[];
+const boxes=[],arena=[];
 function box(x,y,z,w,h,d,color){
   const g=new THREE.BoxGeometry(w,h,d), uv=g.attributes.uv;
   [[d,h],[d,h],[w,d],[w,d],[w,h],[w,h]].forEach(([a,b],f)=>{for(let i=f*4;i<f*4+4;i++)uv.setXY(i,uv.getX(i)*a,uv.getY(i)*b)});
-  const m=new THREE.Mesh(g,new THREE.MeshLambertMaterial({color,map:grid}));m.position.set(x,y,z);scene.add(m);
+  const m=new THREE.Mesh(g,new THREE.MeshLambertMaterial({color,map:grid}));m.position.set(x,y,z);scene.add(m);arena.push(m);
   boxes.push(new THREE.Box3(V(x-w/2,y-h/2,z-d/2),V(x+w/2,y+h/2,z+d/2)));
 }
 box(0,-0.5,0,18,1,18,0x25a55f);
@@ -173,11 +173,67 @@ for(let i=0;i<4;i++)box(-4,(i+1)*.11,-1-i*.8,2,(i+1)*.22,.8,i%2?0xffd23f:0xff4fa
 box(2,1.5,-3,.6,3,.6,0xffffff);box(4,1.5,0,.6,3,.6,0xffd23f);box(-2,1.5,3,.6,3,.6,0x00e0c0); // колонны
 box(0,1.1,-8.5,3,.2,.6,0xffd23f);box(2.5,1.9,-8.5,2,.2,.6,0xffffff);box(5,2.7,-8,3,.2,1.5,0xff4fa3); // уступы
 box(4,.5,-4,2,1,2,0x00e0c0);
-function nearest(p,max){
-  let best=null,bd=max;
-  for(const b of boxes){const q=b.clampPoint(p,V()),d=q.distanceTo(p);if(d<bd){bd=d;best=q}}
-  return best;
+/* ===== КОЛЛИЗИИ: старые коробки + треугольники карты ===== */
+const tri={n:0,a:null,grid:new Map(),stamp:null,qid:0,cs:1.5};
+const gk=(x,y,z)=>(x+256)*262144+(y+256)*512+(z+256);
+const _cp=[0,0,0];
+function cpt(px,py,pz,i){ // ближайшая точка треугольника i к точке; возвращает квадрат расстояния, точка в _cp
+  const A=tri.a,o=i*9,ax=A[o],ay=A[o+1],az=A[o+2],bx=A[o+3],by=A[o+4],bz=A[o+5],cx=A[o+6],cy=A[o+7],cz=A[o+8];
+  const abx=bx-ax,aby=by-ay,abz=bz-az,acx=cx-ax,acy=cy-ay,acz=cz-az,apx=px-ax,apy=py-ay,apz=pz-az;
+  const d1=abx*apx+aby*apy+abz*apz,d2=acx*apx+acy*apy+acz*apz;
+  let x,y,z;
+  const fin=()=>{_cp[0]=x;_cp[1]=y;_cp[2]=z;const dx=px-x,dy=py-y,dz=pz-z;return dx*dx+dy*dy+dz*dz};
+  if(d1<=0&&d2<=0){x=ax;y=ay;z=az;return fin()}
+  const bpx=px-bx,bpy=py-by,bpz=pz-bz,d3=abx*bpx+aby*bpy+abz*bpz,d4=acx*bpx+acy*bpy+acz*bpz;
+  if(d3>=0&&d4<=d3){x=bx;y=by;z=bz;return fin()}
+  const vc=d1*d4-d3*d2;
+  if(vc<=0&&d1>=0&&d3<=0){const v=d1/(d1-d3);x=ax+v*abx;y=ay+v*aby;z=az+v*abz;return fin()}
+  const cpx=px-cx,cpy=py-cy,cpz=pz-cz,d5=abx*cpx+aby*cpy+abz*cpz,d6=acx*cpx+acy*cpy+acz*cpz;
+  if(d6>=0&&d5<=d6){x=cx;y=cy;z=cz;return fin()}
+  const vb=d5*d2-d1*d6;
+  if(vb<=0&&d2>=0&&d6<=0){const w=d2/(d2-d6);x=ax+w*acx;y=ay+w*acy;z=az+w*acz;return fin()}
+  const va=d3*d6-d5*d4;
+  if(va<=0&&d4-d3>=0&&d5-d6>=0){const w=(d4-d3)/((d4-d3)+(d5-d6));x=bx+w*(cx-bx);y=by+w*(cy-by);z=bz+w*(cz-bz);return fin()}
+  const den=1/(va+vb+vc),v=vb*den,w=vc*den;
+  x=ax+abx*v+acx*w;y=ay+aby*v+acy*w;z=az+abz*v+acz*w;return fin();
 }
+function buildCollider(root,skip){
+  root.updateMatrixWorld(true);
+  const out=[],v=new THREE.Vector3();
+  root.traverse(o=>{
+    if(!o.isMesh||skip.has(o.material&&o.material.name))return;
+    const pos=o.geometry.attributes.position,idx=o.geometry.index,cnt=idx?idx.count:pos.count;
+    for(let t=0;t<cnt;t++){v.fromBufferAttribute(pos,idx?idx.getX(t):t).applyMatrix4(o.matrixWorld);out.push(v.x,v.y,v.z)}
+  });
+  tri.a=Float32Array.from(out);tri.n=Math.floor(tri.a.length/9);tri.stamp=new Uint32Array(tri.n);tri.grid.clear();
+  const cs=tri.cs,A=tri.a;
+  for(let i=0;i<tri.n;i++){
+    const o=i*9;let x0=1e9,y0=1e9,z0=1e9,x1=-1e9,y1=-1e9,z1=-1e9;
+    for(let k=0;k<3;k++){const x=A[o+k*3],y=A[o+k*3+1],z=A[o+k*3+2];
+      if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;if(z<z0)z0=z;if(z>z1)z1=z}
+    for(let ix=Math.floor(x0/cs);ix<=Math.floor(x1/cs);ix++)for(let iy=Math.floor(y0/cs);iy<=Math.floor(y1/cs);iy++)
+      for(let iz=Math.floor(z0/cs);iz<=Math.floor(z1/cs);iz++){
+        const k=gk(ix,iy,iz);let l=tri.grid.get(k);if(!l)tri.grid.set(k,l=[]);l.push(i)}
+  }
+}
+const _q=V();
+/* ближайшая точка геометрии уровня в радиусе max: кладёт в out, возвращает расстояние или -1 */
+function closestInto(p,max,out){
+  let best=max*max,found=false;
+  for(const b of boxes){b.clampPoint(p,_q);const d=_q.distanceToSquared(p);if(d<best){best=d;out.copy(_q);found=true}}
+  if(tri.n){
+    const cs=tri.cs,qid=++tri.qid;
+    for(let ix=Math.floor((p.x-max)/cs);ix<=Math.floor((p.x+max)/cs);ix++)
+    for(let iy=Math.floor((p.y-max)/cs);iy<=Math.floor((p.y+max)/cs);iy++)
+    for(let iz=Math.floor((p.z-max)/cs);iz<=Math.floor((p.z+max)/cs);iz++){
+      const l=tri.grid.get(gk(ix,iy,iz));if(!l)continue;
+      for(let k=0;k<l.length;k++){const t=l[k];if(tri.stamp[t]===qid)continue;tri.stamp[t]=qid;
+        const d=cpt(p.x,p.y,p.z,t);if(d<best){best=d;out.set(_cp[0],_cp[1],_cp[2]);found=true}}
+    }
+  }
+  return found?Math.sqrt(best):-1;
+}
+function nearest(p,max){const o=V();return closestInto(p,max,o)>=0?o:null}
 /* ===== МОДЕЛЬ РУКИ (hand.glb, левая; правая = зеркало) ===== */
 const HAND_URL='hand.glb', HAND_SCALE=.0215, CURL_SIGN=1; // если пальцы гнутся не в ту сторону — поставьте -1
 const CURL_MAX=[.8,1.1,1.2, 1.6,1.9,1.4, 1.6,1.9,1.4, 1.6,1.9,1.4, 1.6,1.9,1.4];
@@ -413,22 +469,23 @@ function body(){ // присед и прыжок
     }
   }
 }
+const _s=V(),_c=V(),_n=V(),spawn=V(0,0,2);let killY=-5;
 function physics(){
   body();gripHand();stepHand();
   if(!grip)vel.y-=9.8*STEP;
   vel.clampLength(0,7);
   pos.addScaledVector(vel,STEP);grounded=false;
-  for(const b of boxes){
-    const lo=pos.y+R,hi=pos.y+H-R, sy=lo>b.max.y?lo:hi<b.min.y?hi:Math.max(lo,b.min.y);
-    const s=V(pos.x,sy,pos.z), n=s.clone().sub(b.clampPoint(s,V()));let len=n.length();
-    if(len>=R)continue;
-    if(len<1e-5){n.set(0,1,0);len=R-(b.max.y-pos.y)}else n.divideScalar(len);
-    pos.addScaledVector(n,R-len);
-    const into=vel.dot(n);if(into<0)vel.addScaledVector(n,-into);
-    if(n.y>.6)grounded=true;
+  for(let pass=0;pass<2;pass++)for(const sy of [pos.y+R,pos.y+H/2,pos.y+H-R]){ // три сферы по высоте тела
+    _s.set(pos.x,sy,pos.z);
+    let len=closestInto(_s,R,_c);if(len<0)continue;
+    _n.copy(_s).sub(_c);
+    if(len<1e-5){_n.set(0,1,0);len=0}else _n.divideScalar(len);
+    pos.addScaledVector(_n,R-len);
+    const into=vel.dot(_n);if(into<0)vel.addScaledVector(_n,-into);
+    if(_n.y>.6)grounded=true;
   }
   if(grounded&&!grip){const f=Math.exp(-3.5*STEP);vel.x*=f;vel.z*=f}
-  if(pos.y<-5){pos.set(0,0,2);vel.set(0,0,0)}
+  if(pos.y<killY){pos.copy(spawn);vel.set(0,0,0)}
 }
 function showHand(g,p,on,rot){ // сферический коллайдер кисти: не проходит сквозь стены
   g.position.copy(p);g.quaternion.copy(rot);
@@ -448,7 +505,7 @@ function loop(now){
   side=$('side').value;readPad();track(now);
   const text=['Камера: '+(dark?'темно! снимите крышку BOBOVR':camState),'Пад: '+input.info,
     'Джойстик-рука: '+(grip?'СХВАТИЛ':'отпустил'),'Свободная: '+(step?'РЫВОК':'свободна')];
-  if(!running){$('status').innerHTML=text.slice(0,2).join('<br>');return}
+  if(!running){$('status').innerHTML=text.slice(0,2).concat('Карта: '+mapState).join('<br>');return}
   
   for(acc+=dt;acc>=STEP;acc-=STEP)physics();
   camera.position.copy(eye());camera.quaternion.copy(headQ);
@@ -462,6 +519,69 @@ function loop(now){
   }
   renderStereo();
 }
+/* ===== КАРТА backrooms.glb ===== */
+let mapState='загрузка…';
+const SKIPMAT=new Set(['Translucent','Traslucent','Window_1','Exit_Traslucent','Lamp','Ceiling_Lamp','Sensor','Socket_1','Emission_Red','Exit_Sign','Vent_1']);
+const headLight=new THREE.PointLight(0xfff0c8,10,16,2);
+new GLTFLoader().load('backrooms.glb',gl=>{
+  const root=gl.scene;
+  root.traverse(o=>{if(o.isMesh){const m=o.material;m.metalness=0;m.metalnessMap=null;m.roughness=Math.max(m.roughness,.7);m.needsUpdate=true}});
+  scene.add(root);buildCollider(root,SKIPMAT);
+  arena.forEach(m=>scene.remove(m));arena.length=0;boxes.length=0;     // старая арена больше не нужна
+  scene.background=new THREE.Color(0x120f06);scene.fog=new THREE.Fog(0x120f06,10,45);
+  hemi.color.set(0xfff0c0);hemi.groundColor.set(0x6b5a2a);hemi.intensity=1.6;sun.intensity=0;
+  camera.add(headLight);
+  spawn.set(-26.25,-0.07,1.5);killY=-5;pos.copy(spawn);vel.set(0,0,0);
+  mapState='готова';
+},e=>{if(e.total)mapState='загрузка '+Math.round(e.loaded/e.total*100)+'%'},
+()=>{mapState='не найдена (backrooms.glb), играю на старой арене'});
+
+/* ===== МОНСТР В МЕНЮ (monster.glb, своя анимация) ===== */
+let monR=null;
+(function(){
+  const cv=$('mon');
+  try{monR=new THREE.WebGLRenderer({canvas:cv,alpha:true,antialias:true})}catch{cv.style.display='none';return}
+  monR.setPixelRatio(Math.min(devicePixelRatio,2));
+  const S=new THREE.Scene(),C=new THREE.PerspectiveCamera(32,1,.1,50);
+  S.add(new THREE.HemisphereLight(0xffffff,0x443322,2.2));
+  const key=new THREE.DirectionalLight(0xff9a6a,2.5);key.position.set(-3,4,3);S.add(key);
+  const rim=new THREE.DirectionalLight(0x6aa0ff,1.5);rim.position.set(3,2,-3);S.add(rim);
+  C.position.set(0,.2,6.4);C.lookAt(0,0,0);
+  const fit=()=>{const w=cv.clientWidth||320,h=cv.clientHeight||240;monR.setSize(w,h,false);C.aspect=w/h;C.updateProjectionMatrix()};
+  fit();addEventListener('resize',fit);
+  let mixer=null,pivot=null;
+  new GLTFLoader().load('monster.glb',gl=>{
+    const model=gl.scene;pivot=new THREE.Group();pivot.add(model);
+    const skinned=[];model.traverse(o=>{if(o.isMesh){o.frustumCulled=false;if(o.isSkinnedMesh)skinned.push(o)}});
+    // у модели на скин-мешах стоят свои трансформы: выбираем привязку, при которой монстр стоит «в рост», а не плоский
+    const measure=()=>{model.updateMatrixWorld(true);const b=new THREE.Box3(),v=new THREE.Vector3();
+      for(const m of skinned){m.skeleton.update();const n=m.geometry.attributes.position.count;
+        for(let i=0;i<n;i+=7){m.getVertexPosition(i,v);v.applyMatrix4(m.matrixWorld);b.expandByPoint(v)}}return b};
+    const score=b=>{const z=b.getSize(new THREE.Vector3());return z.y/Math.max(z.x,z.z,1e-6)};
+    let box;
+    try{
+      box=measure();const old=skinned.map(m=>m.bindMatrix.clone());
+      skinned.forEach(m=>m.bind(m.skeleton,new THREE.Matrix4()));
+      const box2=measure();
+      if(score(box2)>score(box))box=box2;else skinned.forEach((m,i)=>m.bind(m.skeleton,old[i]));
+    }catch(e){box=new THREE.Box3().setFromObject(model)}
+    const size=box.getSize(new THREE.Vector3()),ctr=box.getCenter(new THREE.Vector3());
+    model.position.copy(ctr).negate();pivot.scale.setScalar(2.4/Math.max(size.y,1e-3));
+    S.add(pivot);
+    mixer=new THREE.AnimationMixer(model);
+    if(gl.animations.length)mixer.clipAction(gl.animations[0]).play();
+  },undefined,()=>console.warn('monster.glb не найден'));
+  const clock=new THREE.Clock();
+  (function tick(){
+    if(running){monR.dispose();monR.forceContextLoss&&monR.forceContextLoss();return} // игра началась: освобождаем видеопамять
+    requestAnimationFrame(tick);
+    const dt=Math.min(clock.getDelta(),.05);
+    if(mixer)mixer.update(dt);
+    if(pivot)pivot.rotation.y+=dt*.6;
+    monR.render(S,C);
+  })();
+})();
+
 renderer.setAnimationLoop(loop);
 
 $('ipd').oninput=e=>$('ipdv').textContent=e.target.value;
