@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Проверка трекинга рук</title>
+<style>
+body{margin:0;background:#101c46;color:#fff;font:18px system-ui,sans-serif;text-align:center}
+canvas{width:100%;max-height:75vh;object-fit:contain}
+button{font:inherit;font-weight:700;padding:14px 22px;margin:8px;border:0;border-radius:8px;background:#ffd23f}
+</style></head><body>
+<button id="go">Включить камеру</button>
+<div id="s">Нажмите кнопку</div>
+<canvas id="c"></canvas>
+<script type="module">
+const s=document.getElementById('s'), c=document.getElementById('c'), x=c.getContext('2d');
+const BONES=[[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
+document.getElementById('go').onclick=async e=>{
+  e.target.disabled=true;
+  try{
+    s.textContent='Запрашиваю камеру…';
+    const video=document.createElement('video');video.muted=video.playsInline=true;
+    video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:640,height:480}});
+    await video.play();
+    s.textContent='Загружаю модель…';
+    const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const {FilesetResolver,HandLandmarker}=await import(base+'/vision_bundle.mjs');
+    const files=await FilesetResolver.forVisionTasks(base+'/wasm');
+    const make=delegate=>HandLandmarker.createFromOptions(files,{runningMode:'VIDEO',numHands:2,
+      baseOptions:{delegate,modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'}});
+    const tracker=await make('GPU').catch(()=>make('CPU'));
+    let last=-1;
+    (function loop(){
+      requestAnimationFrame(loop);
+      if(video.currentTime===last)return;
+      last=video.currentTime;
+      c.width=video.videoWidth;c.height=video.videoHeight;
+      x.drawImage(video,0,0);
+      const hands=tracker.detectForVideo(video,performance.now()).landmarks;
+      x.strokeStyle='#39ff14';x.lineWidth=4;
+      for(const p of hands)for(const chain of BONES){
+        x.beginPath();chain.forEach(i=>x.lineTo(p[i].x*c.width,p[i].y*c.height));x.stroke();
+      }
+      s.textContent=hands.length?'Вижу рук: '+hands.length:'Ищу ладонь…';
+    })();
+  }catch(err){s.textContent='Ошибка: '+err.name+' — '+err.message;e.target.disabled=false}
+};
+</script></body></html>
