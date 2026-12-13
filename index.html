@@ -23,7 +23,8 @@ button,select{font:inherit;padding:11px;border:0;border-radius:8px}button{backgr
 <script type="module">
 import * as THREE from 'three';
 const $=id=>document.getElementById(id), V=(x=0,y=0,z=0)=>new THREE.Vector3(x,y,z), clamp=THREE.MathUtils.clamp;
-const R=0.28,H=1.65,EYE=1.5,HAND=0.1,STEP=1/60,MAXV=5;
+let H=1.65,EYE=1.5;
+const R=0.28,HAND=0.1,STEP=1/60,MAXV=5;
 let side='left', running=false;
 
 /* ===== СУСТАВЫ РУК И ЩИПОК ===== */
@@ -278,7 +279,9 @@ function readPad(){
   const b=i=>g?.buttons[i]?.value>.5, dz=v=>Math.abs(v||0)>.18?v:0;
   input.x=clamp(dz(g?.axes[0])+!!keys.KeyD-!!keys.KeyA,-1,1);
   input.y=clamp(dz(g?.axes[1])+!!keys.KeyS-!!keys.KeyW,-1,1);
-  input.grip=[0,2,4,5,6,7].some(b)||!!(keys.Space||keys.KeyE||keys.Enter);
+  input.crouch=b(1)||b(10)||!!keys.ShiftLeft;
+  const j=b(2)||!!keys.KeyJ;if(j&&!input.jwas)input.jump=true;input.jwas=j;
+  input.grip=[0,4,5,6,7].some(b)||!!(keys.Space||keys.KeyE||keys.Enter);
   const c=b(3)||b(9)||!!keys.KeyC;if(c&&!input.cal)calibrate();input.cal=c;
   input.info=g?`кн[${g.buttons.map((q,i)=>q.value>.5?i:'').filter(String)}] оси ${g.axes.slice(0,4).map(a=>a.toFixed(1))}`:blocked?'заблокирован, откройте в Chrome':'нет (нажмите кнопку)';
 }
@@ -316,28 +319,38 @@ function gripHand(){
   handW.copy(grip||target);
 }
 const freeW=V();
-function stepHand(){
-  // виртуальная рука: реальное смещение ×3, чтобы доставать до пола
+let coolUntil=0,flashUntil=0;
+const lastSwipe=V();
+function stepHand(){ // рывки: резкий взмах рукой = толчок тела в обратную сторону
   freeW.copy(eye()).add(V(0,-.5,0)).addScaledVector(hand.off,3);
-  if(!hand.visible){if(step){release(null);step=null}return}
-  if(!hand.fresh)return;
+  const now=performance.now();step=now<flashUntil;
+  if(!hand.visible||!hand.fresh)return;
   hand.fresh=false;
-  if(!step){
-    const q=nearest(freeW,hand.fist?.9:.18);
-    if(q&&(hand.fist||hand.delta.y<0||hand.delta.length()>.01)){
-      const n=freeW.clone().sub(q);if(n.lengthSq()<1e-4)n.set(0,1,0);
-      step={p:q,n:n.normalize(),fist:hand.fist};history.length=0;
+  if(grip||now<coolUntil)return;
+  const v=hand.delta.clone().divideScalar(hand.dt);
+  if(v.length()<.8||(now<coolUntil+350&&v.dot(lastSwipe)<0))return; // возврат руки не считается
+  if(!grounded&&!nearest(pos.clone().add(V(0,.9,0)),1.2))return;
+  vel.addScaledVector(V(v.x,0,v.z),-3);
+  if(v.y<-.8)vel.y=4.2; // взмах вниз = прыжок
+  vel.clampLength(0,6);
+  lastSwipe.copy(v);coolUntil=now+250;flashUntil=now+200;navigator.vibrate?.(20);
+}
+function body(){ // присед и прыжок
+  if(input.crouch)H=Math.max(.9,H-4*STEP);
+  else if(H<1.65&&!nearest(V(pos.x,pos.y+H+.1-R,pos.z),R-.01))H=Math.min(1.65,H+3*STEP);
+  EYE=H-.15;
+  if(input.jump){
+    input.jump=false;
+    if(grounded||grip){
+      const f=V(0,0,-1).applyQuaternion(headQ).setY(0).normalize();
+      vel.addScaledVector(f,1.5);vel.y=4.5;
+      if(grip){grip=null;needRelease=true;history.length=0}
     }
-  }else if((step.fist&&!hand.fist)||(!step.fist&&!hand.fist&&hand.delta.dot(step.n)>.025)){release(null);step=null}
-  if(step&&!grip){
-    step.fist=step.fist||hand.fist;
-    const d=hand.delta.length()<.006?V():hand.delta.clone();
-    drive(d.multiplyScalar(-3/hand.dt),.6);
   }
 }
 function physics(){
-  gripHand();stepHand();
-  if(!grip&&!step)vel.y-=9.8*STEP;
+  body();gripHand();stepHand();
+  if(!grip)vel.y-=9.8*STEP;
   vel.clampLength(0,7);
   pos.addScaledVector(vel,STEP);grounded=false;
   for(const b of boxes){
@@ -349,7 +362,7 @@ function physics(){
     const into=vel.dot(n);if(into<0)vel.addScaledVector(n,-into);
     if(n.y>.6)grounded=true;
   }
-  if(grounded&&!grip&&!step){const f=Math.exp(-6*STEP);vel.x*=f;vel.z*=f}
+  if(grounded&&!grip){const f=Math.exp(-3.5*STEP);vel.x*=f;vel.z*=f}
   if(pos.y<-5){pos.set(0,0,2);vel.set(0,0,0)}
 }
 function showHand(g,p,on){ // сферический коллайдер кисти: не проходит сквозь стены
@@ -369,7 +382,7 @@ function loop(now){
   }else headQ.multiplyQuaternions(yawQ,devQ);
   side=$('side').value;readPad();track(now);
   const text=['Камера: '+(dark?'темно! снимите крышку BOBOVR':camState),'Пад: '+input.info,
-    'Джойстик-рука: '+(grip?'СХВАТИЛ':'отпустил'),'Свободная: '+(step?'ОПОРА':'свободна')];
+    'Джойстик-рука: '+(grip?'СХВАТИЛ':'отпустил'),'Свободная: '+(step?'РЫВОК':'свободна')];
   if(!running){$('status').innerHTML=text.slice(0,2).join('<br>');return}
   
   for(acc+=dt;acc>=STEP;acc-=STEP)physics();
